@@ -562,6 +562,9 @@ pub(super) fn rejection_code(code: &str) -> Option<&'static str> {
         "insufficient_balance" => "Insufficient balance",
         "market_closed" => "Market closed",
         "market_inactive" => "Market inactive",
+        "trading_is_paused" => "Trading is paused",
+        "exchange_is_paused" => "Exchange is paused",
+        "too_many_open_orders" => "Too many open orders",
         "invalid_parameters" => "Invalid parameters",
         "invalid_order_size" => "Invalid order size",
         "invalid_order_price" => "Invalid order price",
@@ -880,11 +883,19 @@ pub(super) mod tests {
     #[case(400, "post_only_cross", true)]
     #[case(403, "authentication_error", true)]
     #[case(409, "market_inactive", true)]
+    #[case(409, "trading_is_paused", true)]
+    #[case(409, "exchange_is_paused", true)]
+    #[case(400, "too_many_open_orders", true)]
     #[case(400, "duplicate_client_order_id", false)]
     #[case(409, "duplicate_client_order_id", false)]
     #[case(400, "unrecognized_outcome", false)]
+    #[case(409, "fill_or_kill_insufficient_resting_volume", false)]
+    #[case(404, "market_not_found", false)]
+    #[case(404, "insufficient_shard_balance", false)]
     #[case(429, "too_many_requests", false)]
     #[case(503, "invalid_order", false)]
+    #[case(404, "exchange_is_paused", false)]
+    #[case(503, "exchange_is_paused", false)]
     fn failure_classification_requires_definitive_rejection(
         #[case] status: u16,
         #[case] code: &str,

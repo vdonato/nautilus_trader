@@ -742,6 +742,11 @@ Kalshi validates market, exchange, and shard trading status when it receives the
   account state reports holds as locked, capped at the cash total. Kalshi enforces funding: an order
   the balance cannot fund is rejected by the venue rather than denied locally. Concurrent
   submissions cannot reuse reducible contracts.
+- **Open order limit**: Kalshi's
+  [order errors](https://docs.kalshi.com/getting_started/order_errors) page documents HTTP 400
+  `too_many_open_orders` for every new order, including IOC and reduce-only orders, while the
+  account is at its resting-order limit on the shard. The adapter reports the rejection as
+  `OrderRejected`.
 
 #### Reduce-only orders
 
@@ -836,6 +841,11 @@ the account net but cannot reserve a strategy position against an external fill.
 - **Market close**: After `close_time`, Kalshi rejects all order operations, including cancellation,
   with HTTP 409 `market_inactive` and cancels resting orders shortly after close. The adapter
   reports the rejection as `OrderRejected`, `OrderModifyRejected`, or `OrderCancelRejected`.
+- **Pauses**: Kalshi's [order errors](https://docs.kalshi.com/getting_started/order_errors) page
+  documents HTTP 409 `trading_is_paused` for submissions and amendments during a trading pause, and
+  HTTP 409 `exchange_is_paused` for all order operations, including cancellation, during an
+  exchange pause. The adapter reports the rejection as `OrderRejected`, `OrderModifyRejected`, or
+  `OrderCancelRejected`.
 - **Admission window**: A single change requires an active connection on the generation that
   captured it and no irreversible settlement block; it does not wait for recovery. It has 15
   seconds from capture to complete preparation. Batch cancellation admits each chunk only without an

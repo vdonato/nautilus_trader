@@ -4068,6 +4068,10 @@ impl SubmissionPeer {
             "rate-limited-delayed" => (429, "{}".to_owned()),
             "post_only" | "post-only-no-row" => (400, fixtures["reject_post_only"].to_string()),
             "reject" => (400, fixtures["reject_balance"].to_string()),
+            "trading-paused" => (
+                409,
+                json!({"error": {"code": "trading_is_paused"}}).to_string(),
+            ),
             "duplicate" => (409, fixtures["reject_duplicate"].to_string()),
             _ => (201, ack.to_string()),
         };
@@ -4592,6 +4596,7 @@ async fn single_submit_429_and_lost_response_recovery_at_shutdown(#[case] mode: 
 #[case("unknown", OrderStatus::Submitted, "0.750000")]
 #[case("duplicate", OrderStatus::Submitted, "0.750000")]
 #[case("reject", OrderStatus::Rejected, "0")]
+#[case("trading-paused", OrderStatus::Rejected, "0")]
 #[case("post_only", OrderStatus::Rejected, "0")]
 #[case("identity", OrderStatus::Submitted, "0.750000")]
 #[tokio::test]
@@ -4648,7 +4653,7 @@ async fn native_gtc_failures_preserve_the_evidence_authority(
                 .iter()
                 .filter(|event| matches!(event, OrderEventAny::Rejected(_)))
                 .count(),
-            usize::from(mode == "reject" || mode == "post_only")
+            usize::from(matches!(mode, "reject" | "trading-paused" | "post_only"))
         );
         assert!(
             !events
@@ -4661,10 +4666,10 @@ async fn native_gtc_failures_preserve_the_evidence_authority(
                 assert_eq!(rejected.due_post_only, mode == "post_only");
                 assert_eq!(
                     rejected.reason.as_str(),
-                    if mode == "post_only" {
-                        "Post-only order would cross"
-                    } else {
-                        "Insufficient balance"
+                    match mode {
+                        "post_only" => "Post-only order would cross",
+                        "trading-paused" => "Trading is paused",
+                        _ => "Insufficient balance",
                     }
                 );
             }
@@ -8951,6 +8956,10 @@ impl MutationPeer {
             "unknown" | "lost" => (503, fixtures["reject_temporary"].to_string()),
             "not-found" => (404, fixtures["reject_missing_order"].to_string()),
             "reject" | "late-reject" => (400, fixtures["reject_parameters"].to_string()),
+            "exchange-paused" => (
+                409,
+                json!({"error": {"code": "exchange_is_paused"}}).to_string(),
+            ),
             "malformed" => (200, "{".into()),
             "identity" => {
                 ack["order_id"] = "other-order".into();
@@ -10015,6 +10024,7 @@ async fn native_change_ambiguity_reconciles_without_replay(
 
 #[rstest]
 #[case::venue_reject("reject", "Invalid parameters", true)]
+#[case::exchange_paused("exchange-paused", "Exchange is paused", true)]
 #[case::off_grid(
     "off-grid",
     "VALIDATION_FAILED: Kalshi price is off the market grid",
@@ -11390,6 +11400,9 @@ impl BatchPeer {
                     error["details"] = "invalid quantity".into();
                     return json!({"client_order_id":child["client_order_id"],"error":error,"ts_ms":null});
                 }
+                "reject-paused" => {
+                    return json!({"client_order_id":child["client_order_id"],"error":{"code":"trading_is_paused","details":""},"ts_ms":null});
+                }
                 _ => {}
             }
         }
@@ -11427,17 +11440,20 @@ impl BatchPeer {
             return json!({"order_id":child["order_id"], "client_order_id":null, "ts_ms":null, "reduced_by":"0.00", "error":{"code":mode}});
         }
 
-        if matches!(mode, "reject" | "reject-null") && index == 1 {
+        if matches!(mode, "reject" | "reject-null" | "exchange-paused") && index == 1 {
             if mode == "reject-null" {
                 result["client_order_id"] = Value::Null;
             }
 
             result["reduced_by"] = "0.00".into();
             result.as_object_mut().unwrap().remove("ts_ms");
-            result["error"] =
+            result["error"] = if mode == "exchange-paused" {
+                json!({"code": "exchange_is_paused", "details": ""})
+            } else {
                 serde_json::from_str::<Value>(include_str!("../../test_data/rest_responses.json"))
                     .unwrap()["reject_cancel"]
-                    .clone();
+                    .clone()
+            };
         } else if !matches!(mode, "unknown" | "whole-reject")
             && (mode != "partial-unknown" || index == 0)
         {
@@ -11585,6 +11601,7 @@ fn native_cancel_batch(harness: &ExecutionHarness, orders: &[OrderAny]) -> Batch
 #[case("reject", 0)]
 #[case("reject-details", 0)]
 #[case("reject-invalid", 0)]
+#[case("reject-paused", 0)]
 #[case("reordered", 7)]
 #[tokio::test]
 async fn native_batch_list_correlates_each_child_and_recovers(
@@ -11650,6 +11667,7 @@ async fn native_batch_list_correlates_each_child_and_recovers(
 
         let expected = match mode {
             "reject-invalid" => ("Invalid order", false),
+            "reject-paused" => ("Trading is paused", false),
             _ => ("Post-only order would cross", true),
         };
 
@@ -12147,6 +12165,7 @@ async fn native_batch_cancel_skips_closed_children(#[values(false, true)] closed
 #[case("lost", 0)]
 #[case("reject", 0)]
 #[case("reject-null", 0)]
+#[case("exchange-paused", 0)]
 #[case("reordered", 7)]
 #[tokio::test]
 async fn native_batch_cancel_correlates_each_child_and_recovers(
@@ -12184,7 +12203,7 @@ async fn native_batch_cancel_correlates_each_child_and_recovers(
         let events = native_wait(&mut output, || {
             orders.iter().enumerate().all(|(i, order)| {
                 native_status(&harness, order.client_order_id())
-                    == if matches!(mode, "reject" | "reject-null") && i == 1 {
+                    == if matches!(mode, "reject" | "reject-null" | "exchange-paused") && i == 1 {
                         OrderStatus::Accepted
                     } else {
                         OrderStatus::Canceled
@@ -12221,7 +12240,7 @@ async fn native_batch_cancel_correlates_each_child_and_recovers(
                 .iter()
                 .filter(|event| matches!(event, OrderEventAny::Canceled(_)))
                 .count(),
-            if matches!(mode, "reject" | "reject-null") {
+            if matches!(mode, "reject" | "reject-null" | "exchange-paused") {
                 2
             } else {
                 3
@@ -12232,11 +12251,20 @@ async fn native_batch_cancel_correlates_each_child_and_recovers(
                 .iter()
                 .filter(|event| matches!(event, OrderEventAny::CancelRejected(_)))
                 .count(),
-            usize::from(matches!(mode, "reject" | "reject-null"))
+            usize::from(matches!(mode, "reject" | "reject-null" | "exchange-paused"))
         );
+
+        if mode == "exchange-paused" {
+            assert!(events.iter().any(|event| matches!(
+                event,
+                OrderEventAny::CancelRejected(rejected)
+                    if rejected.reason.as_str() == "Exchange is paused"
+            )));
+        }
+
         assert_eq!(
             native_balance(&harness).locked.as_decimal(),
-            if matches!(mode, "reject" | "reject-null") {
+            if matches!(mode, "reject" | "reject-null" | "exchange-paused") {
                 dec("0.12")
             } else {
                 Decimal::ZERO
