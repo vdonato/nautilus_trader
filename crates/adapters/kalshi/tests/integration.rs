@@ -72,6 +72,10 @@ mod http;
 mod python;
 
 #[cfg(not(all(feature = "simulation", madsim)))]
+#[path = "common/socket_state.rs"]
+mod socket_state;
+
+#[cfg(not(all(feature = "simulation", madsim)))]
 #[path = "integration/websocket.rs"]
 mod websocket;
 

@@ -28,7 +28,7 @@ use std::{
 
 use nautilus_common::live::dst::time;
 use nautilus_core::{string::secret::SecretString, time::get_atomic_clock_realtime};
-use nautilus_live::task::TaskGroup;
+use nautilus_live::{SocketControl, task::TaskGroup};
 use nautilus_network::{
     SocketState, SocketStateSink,
     error::SendError,
@@ -100,6 +100,7 @@ impl KalshiWsEvent {
 pub struct KalshiWebSocketClient {
     inner: Arc<Shared>,
     tasks: Arc<TaskGroup>,
+    socket_control: Option<Arc<SocketControl>>,
 }
 
 impl Debug for KalshiWebSocketClient {
@@ -142,9 +143,18 @@ impl KalshiWebSocketClient {
             Self {
                 inner,
                 tasks: Arc::new(TaskGroup::new()),
+                socket_control: None,
             },
             receiver,
         ))
+    }
+
+    /// Configures socket state reporting and reconnect control.
+    #[must_use]
+    pub(crate) fn with_socket_control(mut self, control: SocketControl) -> Self {
+        // Clones connect and stop the same transport, so they share one registration
+        self.socket_control = Some(Arc::new(control));
+        self
     }
 
     /// Connects, authenticates, and waits for retained subscriptions to be confirmed.
@@ -191,6 +201,7 @@ impl KalshiWebSocketClient {
 
             ws_client.set_auth_tracker(self.inner.auth.clone(), false);
             self.inner.auth.succeed();
+            let reconnect = ws_client.reconnect_handle();
             {
                 let mut state = self
                     .inner
@@ -213,6 +224,10 @@ impl KalshiWebSocketClient {
                 let _ = sender.send(HandlerCommand::Reconcile);
             }
 
+            if let Some(control) = &self.socket_control {
+                control.register(move || reconnect.request_reconnect());
+            }
+
             Some(startup)
         };
 
@@ -233,9 +248,10 @@ impl KalshiWebSocketClient {
         let input = sender.clone();
         let startup = Arc::downgrade(startup);
         let subscriptions = self.inner.subscriptions.clone();
-        let state_sink = {
+
+        let on_state = {
             let sender = sender.clone();
-            SocketStateSink::new(move |state| {
+            move |state: SocketState| {
                 if state == SocketState::Disconnected {
                     if let Some(signal) = startup.upgrade()
                         && !subscriptions.pending_subscribe().is_empty()
@@ -245,8 +261,14 @@ impl KalshiWebSocketClient {
 
                     let _ = sender.send(HandlerCommand::Disconnected { report_disconnect });
                 }
-            })
+            }
         };
+
+        let state_sink = match &self.socket_control {
+            Some(control) => control.sink_with(on_state),
+            None => SocketStateSink::new(on_state),
+        };
+
         let (config, provider) = managed_connection_config(&self.inner.config)?;
         self.inner.auth.begin();
 
@@ -619,6 +641,11 @@ impl KalshiWebSocketClient {
             state.ws_client.clone()
         };
 
+        // The owning task can be aborted at any later await
+        if let Some(control) = &self.socket_control {
+            control.deregister();
+        }
+
         self.tasks.begin_shutdown();
 
         if let Some(ws_client) = ws_client {
@@ -833,7 +860,17 @@ pub(super) mod tests {
         use aws_lc_rs::signature::{ED25519, UnparsedPublicKey};
         use base64::prelude::*;
         use futures_util::{SinkExt, StreamExt};
+        use nautilus_common::{
+            live::runner::replace_system_event_sender,
+            messages::{
+                SystemEvent,
+                system::{SocketState, SocketStateChange},
+            },
+        };
         use nautilus_core::time::get_atomic_clock_realtime;
+        use nautilus_live::{
+            SocketControl, SocketReconnectRegistry, SocketReconnectRequestOutcome,
+        };
         use nautilus_network::{
             RECONNECTED,
             error::SendError,
@@ -843,14 +880,19 @@ pub(super) mod tests {
         use rstest::rstest;
         use tokio::{io::AsyncReadExt, net::TcpListener, task, time};
         use tokio_tungstenite::{accept_async, tungstenite::Message};
+        use ustr::Ustr;
 
         use super::{
             Arc, HeaderProvider, KalshiDataClientConfig, KalshiWebSocketClient, KalshiWsEvent,
         };
-        use crate::websocket::{
-            client::{connection_config, managed_connection_config},
-            handler::{HandlerCommand, KalshiWsHandler},
-            messages::{KalshiChannel, KalshiSubscription, KalshiUpdateAction},
+        use crate::{
+            common::consts::{KALSHI_CLIENT_ID, KALSHI_VENUE},
+            websocket::{
+                USER_STREAMS_ENDPOINT,
+                client::{connection_config, managed_connection_config},
+                handler::{HandlerCommand, KalshiWsHandler},
+                messages::{KalshiChannel, KalshiSubscription, KalshiUpdateAction},
+            },
         };
 
         #[allow(dead_code, reason = "shared key fixtures also serve integration tests")]
@@ -883,6 +925,43 @@ pub(super) mod tests {
                 ws_timeout_secs: 7,
                 ..Default::default()
             }
+        }
+
+        fn socket_control(
+            registry: &SocketReconnectRegistry,
+        ) -> (
+            SocketControl,
+            tokio::sync::mpsc::UnboundedReceiver<SystemEvent>,
+        ) {
+            let (sender, states) = tokio::sync::mpsc::unbounded_channel();
+            replace_system_event_sender(sender);
+            let control = SocketControl::with_registry(
+                *KALSHI_CLIENT_ID,
+                Some(*KALSHI_VENUE),
+                USER_STREAMS_ENDPOINT,
+                registry,
+            );
+            (control, states)
+        }
+
+        async fn assert_next_socket_state(
+            states: &mut tokio::sync::mpsc::UnboundedReceiver<SystemEvent>,
+            expected: SocketState,
+        ) {
+            let SystemEvent::SocketState(change) =
+                time::timeout(Duration::from_secs(5), states.recv())
+                    .await
+                    .expect("Timed out waiting for a socket state")
+                    .unwrap();
+            assert_eq!(
+                change,
+                SocketStateChange::new(
+                    *KALSHI_CLIENT_ID,
+                    Some(*KALSHI_VENUE),
+                    Ustr::from(USER_STREAMS_ENDPOINT),
+                    expected,
+                )
+            );
         }
 
         #[rstest]
@@ -1130,15 +1209,28 @@ pub(super) mod tests {
         }
 
         #[rstest]
-        #[case::data(false)]
-        #[case::private(true)]
+        #[case::data(false, false)]
+        #[case::private(true, false)]
+        #[case::data_with_socket_control(false, true)]
+        #[case::private_with_socket_control(true, true)]
         #[tokio::test]
-        async fn managed_disconnect_before_subscription_confirmation(#[case] private: bool) {
+        async fn managed_disconnect_before_subscription_confirmation(
+            #[case] private: bool,
+            #[case] with_control: bool,
+        ) {
             time::timeout(Duration::from_secs(10), async {
                 let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let mut config = config(listener.local_addr().unwrap(), false);
                 config.ws_timeout_secs = 2;
                 let (client, mut events) = KalshiWebSocketClient::new(config).unwrap();
+                let (control, _states) = socket_control(&SocketReconnectRegistry::default());
+
+                let client = if with_control {
+                    client.with_socket_control(control)
+                } else {
+                    client
+                };
+
                 client
                     .subscribe(KalshiSubscription {
                         channel: KalshiChannel::OrderbookDelta,
@@ -1864,13 +1956,24 @@ pub(super) mod tests {
             );
         }
 
+        #[rstest]
+        #[case::without_socket_control(false)]
+        #[case::with_socket_control(true)]
         #[tokio::test]
-        async fn managed_first_ready_ends_startup_attribution() {
+        async fn managed_first_ready_ends_startup_attribution(#[case] with_control: bool) {
             time::timeout(Duration::from_secs(15), async {
                 let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let mut config = config(listener.local_addr().unwrap(), false);
                 config.ws_timeout_secs = 5;
                 let (client, mut events) = KalshiWebSocketClient::new(config).unwrap();
+                let (control, mut states) = socket_control(&SocketReconnectRegistry::default());
+
+                let client = if with_control {
+                    client.with_socket_control(control)
+                } else {
+                    client
+                };
+
                 retain_book(&client);
                 let frames = startup_frames();
                 let frame = |name: &str| frames[name].as_str().unwrap();
@@ -1907,6 +2010,18 @@ pub(super) mod tests {
                         message: "Kalshi WebSocket transport disconnected".into(),
                     }
                 );
+
+                if with_control {
+                    for expected in [
+                        SocketState::Connected,
+                        SocketState::Disconnected,
+                        SocketState::Connected,
+                        SocketState::Disconnected,
+                    ] {
+                        assert_next_socket_state(&mut states, expected).await;
+                    }
+                }
+
                 let (held, _) = listener.accept().await.unwrap();
                 assert!(!client.is_active());
                 assert!(futures_util::poll!(&mut initial).is_pending());
@@ -1919,6 +2034,71 @@ pub(super) mod tests {
             })
             .await
             .expect("First Ready attribution test exceeded its 15-second guard");
+        }
+
+        #[tokio::test]
+        async fn managed_failed_startup_releases_reconnect_handle_for_next_connect() {
+            time::timeout(Duration::from_secs(10), async {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let mut config = config(listener.local_addr().unwrap(), false);
+                config.ws_timeout_secs = 2;
+                let registry = SocketReconnectRegistry::default();
+                let (control, mut states) = socket_control(&registry);
+                let (client, mut events) = KalshiWebSocketClient::new(config).unwrap();
+                let client = client.with_socket_control(control);
+                retain_book(&client);
+                let lookup =
+                    || registry.handle(*KALSHI_CLIENT_ID, Ustr::from(USER_STREAMS_ENDPOINT));
+                let frames = startup_frames();
+                let frame = |name: &str| frames[name].as_str().unwrap();
+
+                let accept = || async {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    accept_startup_subscribe(stream, frame("book_subscribe")).await
+                };
+
+                let initial = client.connect_private();
+                tokio::pin!(initial);
+                let mut peer = tokio::select! {
+                    biased;
+                    result = &mut initial => panic!("Connect completed before confirmation: {result:?}"),
+                    peer = accept() => peer,
+                };
+                assert!(lookup().is_some());
+                peer.send(Message::Close(None)).await.unwrap();
+                let (held, _) = listener.accept().await.unwrap();
+                assert_eq!(
+                    initial.await.unwrap_err().to_string(),
+                    "Kalshi WebSocket disconnected before subscription confirmation"
+                );
+                assert_startup_stopped(&client, &mut events);
+                assert!(lookup().is_none());
+                assert_next_socket_state(&mut states, SocketState::Connected).await;
+                assert_next_socket_state(&mut states, SocketState::Disconnected).await;
+                drop(held);
+
+                let (result, _peer) = tokio::join!(client.connect_private(), async {
+                    let mut peer = accept().await;
+                    peer.send(Message::text(frame("book_subscribed")))
+                        .await
+                        .unwrap();
+                    peer
+                });
+                result.unwrap();
+                assert!(client.is_active());
+                assert_next_socket_state(&mut states, SocketState::Connected).await;
+                let handle = lookup().expect("Reconnect handle was not registered again");
+
+                client.stop().await.unwrap();
+                assert!(lookup().is_none());
+                assert_eq!(
+                    handle.request_reconnect(),
+                    SocketReconnectRequestOutcome::Closed
+                );
+                assert!(states.try_recv().is_err());
+            })
+            .await
+            .expect("Reconnect handle release test exceeded its 10-second guard");
         }
 
         #[tokio::test(flavor = "current_thread", start_paused = true)]

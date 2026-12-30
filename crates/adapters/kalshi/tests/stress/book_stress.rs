@@ -79,7 +79,7 @@ use stress::{
 use tokio_tungstenite::tungstenite::Message;
 
 const STREAM: &str = "kalshi";
-const ENDPOINT: &str = "kalshi-data-stream";
+const ENDPOINT: &str = "kalshi-data-streams";
 const DEPTH: usize = 100;
 const ORACLE_EVENTS_MAX: usize = 16_384;
 const ORACLE_CLOCKS_MAX: usize = 4096;

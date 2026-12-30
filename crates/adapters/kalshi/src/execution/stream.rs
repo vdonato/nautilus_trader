@@ -4551,6 +4551,8 @@ mod tests {
         Closed,
         #[cfg(not(all(feature = "simulation", madsim)))]
         PeerClose,
+        #[cfg(not(all(feature = "simulation", madsim)))]
+        PeerCloseWithSocketControl,
     }
 
     async fn bind_recovery_peer() -> (RecoveryListener, std::net::SocketAddr) {
@@ -4705,6 +4707,14 @@ mod tests {
         not(all(feature = "simulation", madsim)),
         case::position_scope_peer_close("/markets/", true, HeldReadEvent::PeerClose)
     )]
+    #[cfg_attr(
+        not(all(feature = "simulation", madsim)),
+        case::position_scope_peer_close_with_socket_control(
+            "/markets/",
+            true,
+            HeldReadEvent::PeerCloseWithSocketControl
+        )
+    )]
     #[case::position_scope_notice("/markets/", true, HeldReadEvent::Notice)]
     #[case::position_scope_malformed_notice("/markets/", true, HeldReadEvent::MalformedThenNotice)]
     #[case::position_scope_market_error_takes_precedence(
@@ -4734,10 +4744,25 @@ mod tests {
         #[cfg(not(all(feature = "simulation", madsim)))]
         use futures_util::StreamExt;
         use futures_util::poll;
+        #[cfg(not(all(feature = "simulation", madsim)))]
+        use nautilus_common::{
+            live::runner::replace_system_event_sender,
+            messages::{
+                SystemEvent,
+                system::{SocketState, SocketStateChange},
+            },
+        };
+        #[cfg(not(all(feature = "simulation", madsim)))]
+        use nautilus_live::SocketControl;
         use nautilus_network::dst::task;
         use serde_json::{Value, json};
 
         use crate::http::error::KalshiHttpError;
+        #[cfg(not(all(feature = "simulation", madsim)))]
+        use crate::{
+            common::consts::{KALSHI_CLIENT_ID, KALSHI_VENUE},
+            websocket::USER_STREAMS_ENDPOINT,
+        };
 
         time::timeout(Duration::from_secs(10), async {
             let definitions: Value =
@@ -4854,6 +4879,21 @@ mod tests {
             #[cfg(not(all(feature = "simulation", madsim)))]
             let (ws_client, mut transport_events) = KalshiWebSocketClient::new(transport).unwrap();
             #[cfg(not(all(feature = "simulation", madsim)))]
+            let (states_sender, mut states) = tokio::sync::mpsc::unbounded_channel();
+
+            #[cfg(not(all(feature = "simulation", madsim)))]
+            let ws_client = if matches!(incoming, HeldReadEvent::PeerCloseWithSocketControl) {
+                replace_system_event_sender(states_sender);
+                ws_client.with_socket_control(SocketControl::new(
+                    *KALSHI_CLIENT_ID,
+                    Some(*KALSHI_VENUE),
+                    USER_STREAMS_ENDPOINT,
+                ))
+            } else {
+                ws_client
+            };
+
+            #[cfg(not(all(feature = "simulation", madsim)))]
             if scoping {
                 ws_client.connect_private().await.unwrap();
                 private.ws_client = ws_client.clone();
@@ -4889,7 +4929,10 @@ mod tests {
             let mut notices = RecoveryNotices::default();
             let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
             #[cfg(not(all(feature = "simulation", madsim)))]
-            if matches!(incoming, HeldReadEvent::PeerClose) {
+            if matches!(
+                incoming,
+                HeldReadEvent::PeerClose | HeldReadEvent::PeerCloseWithSocketControl
+            ) {
                 assert!(matches!(
                     transport_events.recv().await,
                     Some(KalshiWsEvent::Ready { .. })
@@ -5029,7 +5072,7 @@ mod tests {
                     assert_ne!(private.state.lock().unwrap().session, session);
                 }
                 #[cfg(not(all(feature = "simulation", madsim)))]
-                HeldReadEvent::PeerClose => {
+                HeldReadEvent::PeerClose | HeldReadEvent::PeerCloseWithSocketControl => {
                     close_peer.cancel();
                     assert_eq!(
                         recovery.as_mut().await.unwrap_err().to_string(),
@@ -5038,6 +5081,25 @@ mod tests {
                     assert!(!resume.is_cancelled());
                     assert!(!private.ready.load(Ordering::Acquire));
                     assert_ne!(private.state.lock().unwrap().session, session);
+
+                    if matches!(incoming, HeldReadEvent::PeerCloseWithSocketControl) {
+                        for expected in [SocketState::Connected, SocketState::Disconnected] {
+                            let SystemEvent::SocketState(change) =
+                                time::timeout(Duration::from_secs(5), states.recv())
+                                    .await
+                                    .expect("timed out waiting for a socket state")
+                                    .unwrap();
+                            assert_eq!(
+                                change,
+                                SocketStateChange::new(
+                                    *KALSHI_CLIENT_ID,
+                                    Some(*KALSHI_VENUE),
+                                    USER_STREAMS_ENDPOINT.into(),
+                                    expected,
+                                )
+                            );
+                        }
+                    }
                 }
             }
 

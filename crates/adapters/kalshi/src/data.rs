@@ -45,7 +45,10 @@ use nautilus_core::{
     Params, UUID4,
     time::{AtomicTime, get_atomic_clock_realtime},
 };
-use nautilus_live::task::{TaskGroup, TaskGroupGuard, TaskSpawner};
+use nautilus_live::{
+    SocketControlFactory,
+    task::{TaskGroup, TaskGroupGuard, TaskSpawner},
+};
 use nautilus_model::{
     data::Data,
     enums::BookType,
@@ -65,6 +68,7 @@ use crate::{
     http::{client::KalshiHttpClient, error::KalshiHttpError},
     providers::{KalshiInstrumentProvider, request_bounds},
     websocket::{
+        DATA_STREAMS_ENDPOINT,
         client::{KalshiWebSocketClient, KalshiWsEvent},
         messages::{KalshiChannel, KalshiDataMessage, KalshiSubscription, KalshiWsMessage},
     },
@@ -91,6 +95,7 @@ pub struct KalshiDataClient {
     client_id: ClientId,
     config: KalshiDataClientConfig,
     provider: Arc<KalshiInstrumentProvider>,
+    socket_factory: SocketControlFactory,
     ws_client: Option<KalshiWebSocketClient>,
     session_established: Arc<AtomicBool>,
     disposed: bool,
@@ -152,6 +157,7 @@ impl KalshiDataClient {
             client_id,
             config,
             provider: Arc::new(provider),
+            socket_factory: SocketControlFactory::new(client_id, Some(*KALSHI_VENUE)),
             ws_client: None,
             session_established: Arc::new(AtomicBool::new(false)),
             disposed: false,
@@ -415,6 +421,8 @@ impl DataClient for KalshiDataClient {
         )
         .await?;
         let (ws_client, receiver) = KalshiWebSocketClient::new(self.config.clone())?;
+        let ws_client =
+            ws_client.with_socket_control(self.socket_factory.control(DATA_STREAMS_ENDPOINT));
         ws_client.subscribe(KalshiSubscription {
             channel: KalshiChannel::MarketLifecycleV2,
             market_tickers: Vec::new(),

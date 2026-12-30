@@ -1378,6 +1378,13 @@ cached orders. Keep clients active until their positions settle.
   established, automatic replacement has unlimited attempts with exponential backoff capped at
   5 seconds. Stop, reset, and disposal cancel replacement. The raw `websocket::client::connect`
   helper signs once, and its caller owns subsequent connections and application recovery.
+- **Socket state**: Live data and execution clients publish `SocketStateChanged` on
+  `kalshi-data-streams` and `kalshi-user-streams`. Both endpoints register a reconnect handle, so
+  `reconnect_socket` can target them without cycling the containing client. A requested reconnect
+  replaces only the transport and is handled like an automatic replacement, including as a
+  connection change for queued [execution writes](#write-outcomes). Replacements the adapter
+  requests itself publish the same events. `Connected` reports transport availability; retained
+  subscriptions and execution recovery complete afterwards.
 - **Tungstenite**: This backend is rejected because its TRACE handshake logs can expose
   authentication headers.
 - **Sockudo**: WARN and ERROR handshake diagnostics can include the endpoint authority and a static

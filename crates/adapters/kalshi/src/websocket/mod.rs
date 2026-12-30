@@ -20,3 +20,6 @@ pub mod error;
 pub mod handler;
 pub mod messages;
 pub mod parse;
+
+pub(crate) const DATA_STREAMS_ENDPOINT: &str = "kalshi-data-streams";
+pub(crate) const USER_STREAMS_ENDPOINT: &str = "kalshi-user-streams";

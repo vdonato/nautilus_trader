@@ -56,7 +56,7 @@ use nautilus_core::{
     time::{AtomicTime, get_atomic_clock_realtime},
 };
 use nautilus_live::{
-    ExecutionClientCore, ExecutionEventEmitter,
+    ExecutionClientCore, ExecutionEventEmitter, SocketControlFactory,
     task::{TaskGroup, TaskGroupGuard},
 };
 use nautilus_model::{
@@ -106,6 +106,7 @@ use crate::{
         query::FillsQuery,
     },
     websocket::{
+        USER_STREAMS_ENDPOINT,
         client::KalshiWebSocketClient,
         messages::{KalshiChannel, KalshiSubscription},
     },
@@ -133,6 +134,7 @@ pub struct KalshiExecutionClient {
     ready: Arc<AtomicBool>,
     session_tasks: TaskGroup,
     command_tasks: TaskGroup,
+    socket_factory: SocketControlFactory,
     ws_client: Option<KalshiWebSocketClient>,
     instrument_subscription: Option<InstrumentSubscription>,
     refresh: Option<tokio::sync::mpsc::UnboundedSender<PrivateStreamCommand>>,
@@ -195,6 +197,7 @@ impl KalshiExecutionClient {
         }
 
         core.clear_session_established();
+        let socket_factory = SocketControlFactory::new(core.client_id, Some(core.venue));
         Ok(Self {
             core,
             clock,
@@ -208,6 +211,7 @@ impl KalshiExecutionClient {
             ready: Arc::new(AtomicBool::new(false)),
             session_tasks: TaskGroup::new(),
             command_tasks: TaskGroup::new(),
+            socket_factory,
             ws_client: None,
             instrument_subscription: None,
             refresh: None,
@@ -912,6 +916,8 @@ impl ExecutionClient for KalshiExecutionClient {
         self.start_settlement_timer();
 
         let (ws_client, receiver) = KalshiWebSocketClient::new(self.transport.clone())?;
+        let ws_client =
+            ws_client.with_socket_control(self.socket_factory.control(USER_STREAMS_ENDPOINT));
         for channel in [
             KalshiChannel::UserOrders,
             KalshiChannel::Fill,

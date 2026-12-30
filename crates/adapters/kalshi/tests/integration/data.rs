@@ -33,6 +33,7 @@ use nautilus_common::{
             UnsubscribeBookDeltas, UnsubscribeInstrumentClose, UnsubscribeInstrumentStatus,
             UnsubscribeQuotes, UnsubscribeTrades,
         },
+        system::SocketState,
     },
 };
 use nautilus_core::{UUID4, UnixNanos, params::Params};
@@ -43,7 +44,9 @@ use nautilus_kalshi::{
     },
     data::KalshiDataClient,
 };
-use nautilus_live::book::conformance::BookStreamChecker;
+use nautilus_live::{
+    SocketReconnectRegistry, SocketReconnectRequestOutcome, book::conformance::BookStreamChecker,
+};
 use nautilus_model::{
     data::Data,
     enums::{BookType, InstrumentCloseType, MarketStatusAction, RecordFlag},
@@ -52,8 +55,14 @@ use nautilus_model::{
 };
 use rust_decimal::Decimal;
 use serde_json::Value;
+use ustr::Ustr;
 
-use crate::data_peer::Peer;
+use crate::{
+    data_peer::Peer,
+    socket_state::{capture_system_events, expect_socket_state},
+};
+
+const DATA_STREAMS: &str = "kalshi-data-streams";
 
 #[tokio::test]
 async fn silent_websocket_disconnects_data_client() {
@@ -2429,4 +2438,170 @@ async fn lifecycle_batches_report_partial_acceptance_and_preserve_demand(
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn data_socket_reports_state_and_accepts_reconnect() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let mut peer = Peer::new().await;
+        let id = ids()[0];
+        let registry = SocketReconnectRegistry::default();
+        let mut system_events = capture_system_events();
+        let (mut client, mut events) = registry.scope(|| socket_state_client(&peer, id));
+        let endpoint = Ustr::from(DATA_STREAMS);
+        assert!(registry.handle(*KALSHI_CLIENT_ID, endpoint).is_none());
+
+        client.connect().await.unwrap();
+        expect_socket_state(&mut system_events, DATA_STREAMS, SocketState::Connected).await;
+        expect_data_session(&mut peer, &client, &mut events, id).await;
+
+        let handle = registry.handle(*KALSHI_CLIENT_ID, endpoint).unwrap();
+        assert_eq!(
+            handle.request_reconnect(),
+            SocketReconnectRequestOutcome::Accepted
+        );
+        assert_eq!(
+            handle.request_reconnect(),
+            SocketReconnectRequestOutcome::AlreadyReconnecting
+        );
+        expect_socket_state(&mut system_events, DATA_STREAMS, SocketState::Disconnected).await;
+        expect_socket_state(&mut system_events, DATA_STREAMS, SocketState::Connected).await;
+        expect_data_session(&mut peer, &client, &mut events, id).await;
+
+        client.disconnect().await.unwrap();
+        assert!(registry.handle(*KALSHI_CLIENT_ID, endpoint).is_none());
+        assert_eq!(
+            handle.request_reconnect(),
+            SocketReconnectRequestOutcome::Closed
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn data_socket_reports_peer_loss_and_recovers() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let mut peer = Peer::new().await;
+        let id = ids()[0];
+        let mut system_events = capture_system_events();
+        let (mut client, mut events) = socket_state_client(&peer, id);
+
+        client.connect().await.unwrap();
+        expect_socket_state(&mut system_events, DATA_STREAMS, SocketState::Connected).await;
+        expect_data_session(&mut peer, &client, &mut events, id).await;
+
+        peer.actions.send(("close".into(), Value::Null)).unwrap();
+        expect_socket_state(&mut system_events, DATA_STREAMS, SocketState::Disconnected).await;
+        expect_socket_state(&mut system_events, DATA_STREAMS, SocketState::Connected).await;
+        expect_data_session(&mut peer, &client, &mut events, id).await;
+
+        client.disconnect().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[rstest::rstest]
+#[case::stop(false)]
+#[case::disconnect(true)]
+#[tokio::test]
+async fn data_socket_reporting_survives_restart(#[case] disconnect: bool) {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let mut peer = Peer::new().await;
+        let id = ids()[0];
+        let registry = SocketReconnectRegistry::default();
+        let mut system_events = capture_system_events();
+        let (mut client, mut events) = registry.scope(|| socket_state_client(&peer, id));
+        let endpoint = Ustr::from(DATA_STREAMS);
+
+        client.connect().await.unwrap();
+        expect_socket_state(&mut system_events, DATA_STREAMS, SocketState::Connected).await;
+        expect_data_session(&mut peer, &client, &mut events, id).await;
+        let retired = registry.handle(*KALSHI_CLIENT_ID, endpoint).unwrap();
+
+        if disconnect {
+            client.disconnect().await.unwrap();
+        } else {
+            client.stop().unwrap();
+        }
+
+        client.connect().await.unwrap();
+
+        // A Disconnected published by the stop would arrive first
+        expect_socket_state(&mut system_events, DATA_STREAMS, SocketState::Connected).await;
+        expect_data_session(&mut peer, &client, &mut events, id).await;
+
+        assert_eq!(
+            retired.request_reconnect(),
+            SocketReconnectRequestOutcome::Closed
+        );
+        let handle = registry.handle(*KALSHI_CLIENT_ID, endpoint).unwrap();
+        assert_eq!(
+            handle.request_reconnect(),
+            SocketReconnectRequestOutcome::Accepted
+        );
+        expect_socket_state(&mut system_events, DATA_STREAMS, SocketState::Disconnected).await;
+        expect_socket_state(&mut system_events, DATA_STREAMS, SocketState::Connected).await;
+        expect_data_session(&mut peer, &client, &mut events, id).await;
+
+        client.disconnect().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+fn socket_state_client(
+    peer: &Peer,
+    id: InstrumentId,
+) -> (
+    KalshiDataClient,
+    tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
+) {
+    let (sender, events) = tokio::sync::mpsc::unbounded_channel();
+    let mut client = KalshiDataClient::new(
+        *KALSHI_CLIENT_ID,
+        peer.config.clone(),
+        vec![id],
+        sender.into(),
+    )
+    .unwrap();
+    client.subscribe_trades(trades(id)).unwrap();
+    (client, events)
+}
+
+/// Checks that the current socket carries the retained subscriptions and streams a trade.
+async fn expect_data_session(
+    peer: &mut Peer,
+    client: &KalshiDataClient,
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
+    id: InstrumentId,
+) {
+    let mut params = Vec::new();
+
+    for _ in 0..2 {
+        let command = peer.command().await;
+        assert_eq!(command["cmd"], "subscribe");
+        params.push(command["params"].clone());
+    }
+
+    params.sort_by_key(|params| params["channels"][0].to_string());
+    assert_eq!(
+        params,
+        [
+            serde_json::json!({"channels": ["market_lifecycle_v2"]}),
+            serde_json::json!({"channels": ["trade"], "market_tickers": [id.symbol.as_str()]}),
+        ]
+    );
+
+    peer.emit("trade", id, false);
+
+    let tick = loop {
+        if let DataEvent::Data(Data::Trade(tick)) = next_data_event(events).await {
+            break tick;
+        }
+    };
+
+    assert_eq!(tick.instrument_id, id);
+    assert!(client.is_connected());
 }

@@ -41,6 +41,7 @@ use nautilus_common::{
             GenerateOrderStatusReports, GeneratePositionStatusReports, ModifyOrder, QueryAccount,
             QueryOrder, SubmitOrder, TradingCommand,
         },
+        system::SocketState,
     },
     msgbus::{
         self, TypedIntoHandler, publish_instrument,
@@ -66,7 +67,7 @@ use nautilus_kalshi::{
     },
 };
 use nautilus_live::{
-    ExecutionClientCore,
+    ExecutionClientCore, SocketReconnectRegistry, SocketReconnectRequestOutcome,
     book::conformance::BookStreamChecker,
     builder::LiveNodeBuilder,
     config::{LiveExecutionEngineConfig, LiveNodeConfig},
@@ -103,8 +104,15 @@ use tokio::{
     sync::oneshot,
 };
 use tokio_tungstenite::{accept_async, tungstenite::Message};
+use ustr::Ustr;
 
-use super::{http_request::read_headers, keys};
+use super::{
+    http_request::read_headers,
+    keys,
+    socket_state::{capture_system_events, expect_socket_state},
+};
+
+const USER_STREAMS: &str = "kalshi-user-streams";
 
 #[derive(Debug)]
 enum UpgradeDecision {
@@ -530,8 +538,14 @@ impl Peer {
         pending: Arc<Mutex<Option<Value>>>,
         notification_ready: Arc<tokio::sync::Notify>,
     ) {
+        let mut replacement = None;
+
         loop {
-            let (mut stream, _) = websocket_listener.accept().await.unwrap();
+            let mut stream = match replacement.take() {
+                Some(stream) => stream,
+                None => websocket_listener.accept().await.unwrap().0,
+            };
+
             let gate = upgrade_gate.lock().unwrap().take();
             if let Some(UpgradeGate { arrived, decision }) = gate {
                 arrived.send(()).unwrap();
@@ -550,6 +564,11 @@ impl Peer {
 
             loop {
                 let notice = tokio::select! {
+                    // A requested reconnect opens its replacement before closing this socket
+                    connection = websocket_listener.accept() => {
+                        replacement = Some(connection.unwrap().0);
+                        break;
+                    }
                     frame = ws_client.next() => {
                 let Some(frame) = frame else { break; };
                 let text = match frame.unwrap() {
@@ -4196,10 +4215,27 @@ async fn native_consumer(
     tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
     tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
 ) {
+    native_consumer_with_registry(peer, None).await
+}
+
+async fn native_consumer_with_registry(
+    peer: &Peer,
+    registry: Option<&SocketReconnectRegistry>,
+) -> (
+    ExecutionHarness,
+    tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
+) {
     peer.market.lock().unwrap()["open_time"] = "2020-01-01T00:00:00Z".into();
     peer.market.lock().unwrap()["close_time"] = "2100-01-01T00:00:00Z".into();
     let instrument = bootstrap_instrument();
-    let (harness, mut client, mut output, _data) = bootstrap_consumer(peer, &instrument, false);
+    let build = || bootstrap_consumer(peer, &instrument, false);
+
+    let (harness, mut client, mut output, _data) = match registry {
+        Some(registry) => registry.scope(build),
+        None => build(),
+    };
+
     client.start().unwrap();
     let queued = connect_consuming_accounts(&mut client, &mut output).await;
     replay_bootstrap(&queued);
@@ -8407,6 +8443,102 @@ async fn native_automatic_reconnect_recovers_missed_fill_once() {
         assert_eq!(*peer.submissions.writes.lock().unwrap(), writes);
         assert_eq!(*peer.changes.writes.lock().unwrap(), changes);
         assert_eq!(*peer.batches.writes.lock().unwrap(), batches);
+    })
+    .await
+    .unwrap();
+}
+
+fn native_connected(harness: &ExecutionHarness) -> bool {
+    harness
+        .exec_engine()
+        .borrow()
+        .get_client(&harness.client_id())
+        .unwrap()
+        .is_connected()
+}
+
+fn native_session(harness: &ExecutionHarness) -> Value {
+    let cache = harness.cache().borrow();
+    let account = cache.account(&harness.account_id()).unwrap();
+    account.last_event().unwrap().info.as_ref().unwrap()["kalshi_session"].clone()
+}
+
+fn assert_private_subscriptions(peer: &Peer, sessions: usize) {
+    let session =
+        ["fill", "market_positions", "user_orders"].map(|channel| json!({"channels": [channel]}));
+    let expected: Vec<_> = std::iter::repeat_n(session, sessions).flatten().collect();
+    assert_eq!(*peer.subscribe_params.lock().unwrap(), expected);
+}
+
+#[tokio::test]
+async fn private_socket_reports_state_and_accepts_reconnect() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let peer = Peer::with_timeout(None, 10).await;
+        let registry = SocketReconnectRegistry::default();
+        let mut system_events = capture_system_events();
+        let endpoint = Ustr::from(USER_STREAMS);
+        let (harness, mut output, _data) =
+            native_consumer_with_registry(&peer, Some(&registry)).await;
+        expect_socket_state(&mut system_events, USER_STREAMS, SocketState::Connected).await;
+        assert!(native_connected(&harness));
+        assert_private_subscriptions(&peer, 1);
+
+        let original_session = native_session(&harness);
+        let handle = registry.handle(harness.client_id(), endpoint).unwrap();
+        assert_eq!(
+            handle.request_reconnect(),
+            SocketReconnectRequestOutcome::Accepted
+        );
+        assert_eq!(
+            handle.request_reconnect(),
+            SocketReconnectRequestOutcome::AlreadyReconnecting
+        );
+        assert!(!native_connected(&harness));
+        expect_socket_state(&mut system_events, USER_STREAMS, SocketState::Disconnected).await;
+        expect_socket_state(&mut system_events, USER_STREAMS, SocketState::Connected).await;
+        native_wait(&mut output, || {
+            native_connected(&harness) && native_session(&harness) != original_session
+        })
+        .await;
+
+        assert_private_subscriptions(&peer, 2);
+
+        native_disconnect(&harness).await;
+        assert!(registry.handle(harness.client_id(), endpoint).is_none());
+        assert_eq!(
+            handle.request_reconnect(),
+            SocketReconnectRequestOutcome::Closed
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn private_socket_reports_peer_loss_and_recovers() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let peer = Peer::with_timeout(None, 10).await;
+        let mut system_events = capture_system_events();
+        let (harness, mut output, _data) = native_consumer(&peer).await;
+        expect_socket_state(&mut system_events, USER_STREAMS, SocketState::Connected).await;
+        let original_session = native_session(&harness);
+
+        let (arrival, decide) = peer.hold_next_upgrade();
+        peer.disconnect_websocket();
+        expect_socket_state(&mut system_events, USER_STREAMS, SocketState::Disconnected).await;
+        arrival.await.unwrap();
+        assert!(!native_connected(&harness));
+
+        decide.send(UpgradeDecision::Proceed).unwrap();
+        expect_socket_state(&mut system_events, USER_STREAMS, SocketState::Connected).await;
+        native_wait(&mut output, || {
+            native_connected(&harness) && native_session(&harness) != original_session
+        })
+        .await;
+
+        assert_private_subscriptions(&peer, 2);
+
+        native_disconnect(&harness).await;
     })
     .await
     .unwrap();
